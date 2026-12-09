@@ -131,7 +131,7 @@ jobs:
           $hash = (Get-FileHash -LiteralPath $executable.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
           Write-Output "PRESENTMON_SHA256 $hash"
           $checksumFile = Join-Path $executable.DirectoryName 'SHA256SUMS.txt'
-          "$hash  $($executable.Name)" | Set-Content -LiteralPath $checksumFile -Encoding ascii
+          "$hash  $($executable.Name)`n" | Set-Content -LiteralPath $checksumFile -Encoding ascii -NoNewline
           "executable=$($executable.FullName)" >> $env:GITHUB_OUTPUT
           "sha256=$hash" >> $env:GITHUB_OUTPUT
 
@@ -149,16 +149,31 @@ jobs:
       - name: Run offline console ETL regression tests
         id: etl
         continue-on-error: true
+        timeout-minutes: 90
+        env:
+          BUILT_SHA256: ${{ steps.binary.outputs.sha256 }}
+          BUILT_EXECUTABLE: ${{ steps.binary.outputs.executable }}
         run: |
           $ErrorActionPreference = 'Stop'
           # Match the initial configure so dependency discovery uses the same instance.
           Remove-Item Env:VCPKG_ROOT -ErrorAction SilentlyContinue
-          cmake -S . -B $env:BUILD_DIRECTORY -DPMON_BUILD_TESTS=ON
-          if ($LASTEXITCODE -ne 0) { throw 'Console ETL test configure failed.' }
-          cmake --build $env:BUILD_DIRECTORY --config $env:BUILD_CONFIGURATION --target PresentMonTests
-          if ($LASTEXITCODE -ne 0) { throw 'Console ETL test build failed.' }
-          ctest --test-dir $env:BUILD_DIRECTORY -C $env:BUILD_CONFIGURATION -L 'console.gold' --no-tests=error --output-on-failure
-          if ($LASTEXITCODE -ne 0) { throw 'Console ETL regression tests failed.' }
+          try {
+            cmake -S . -B $env:BUILD_DIRECTORY -DPMON_BUILD_TESTS=ON
+            if ($LASTEXITCODE -ne 0) { throw 'Console ETL test configure failed.' }
+            cmake --build $env:BUILD_DIRECTORY --config $env:BUILD_CONFIGURATION --target PresentMonTests
+            if ($LASTEXITCODE -ne 0) { throw 'Console ETL test build failed.' }
+            ctest --test-dir $env:BUILD_DIRECTORY -C $env:BUILD_CONFIGURATION -L 'console.gold' --no-tests=error --output-on-failure
+            if ($LASTEXITCODE -ne 0) { throw 'Console ETL regression tests failed.' }
+          } finally {
+            $testedHash = (Get-FileHash -LiteralPath $env:BUILT_EXECUTABLE -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash
+            if (-not $testedHash) {
+              Write-Output "::warning::Console SHA-256 after the ETL step is unavailable. Published SHA-256: $env:BUILT_SHA256"
+            } elseif ($testedHash -ne $env:BUILT_SHA256) {
+              Write-Output "::warning::ETL console SHA-256 $testedHash differs from published console SHA-256 $env:BUILT_SHA256"
+            } else {
+              Write-Output 'ETL tests ran on the published console'
+            }
+          }
 
       - name: Report console ETL regression failure
         if: ${{ steps.etl.outcome == 'failure' }}
