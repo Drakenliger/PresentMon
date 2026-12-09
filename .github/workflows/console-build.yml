@@ -1,0 +1,213 @@
+name: Build PresentMon console
+
+'on':
+  workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish the console as a prerelease
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: pwsh
+
+env:
+  SOURCE_COMMIT: 69dafa12b9804b1ea0a5d7595cba8eaf3c127e68
+  CMAKE_MINIMUM_VERSION: '4.2.2'
+  CMAKE_ARCHIVE_SHA256: b71b3515bbba0b9b0e05852a3bcb82af548579fdcd6ba7a23f8608518c44bdde
+  BUILD_GENERATOR: Visual Studio 17 2022
+  BUILD_ARCHITECTURE: x64
+  BUILD_CONFIGURATION: Release
+  BUILD_SCOPE: CONSOLE
+  BUILD_DIRECTORY: build-console-vs2022-x64
+
+jobs:
+  build:
+    runs-on: windows-2022
+    outputs:
+      runner_image: ${{ steps.source.outputs.runner_image }}
+      sha256: ${{ steps.binary.outputs.sha256 }}
+      artifact_id: ${{ steps.artifact.outputs.artifact-id }}
+    steps:
+      - name: Check out pinned PresentMon source
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          repository: GameTechDev/PresentMon
+          ref: ${{ env.SOURCE_COMMIT }}
+          persist-credentials: false
+
+      - name: Verify source and record runner image
+        id: source
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (-not $env:ImageOS -or -not $env:ImageVersion) {
+            throw 'Runner image metadata is missing.'
+          }
+          Write-Output "ImageOS $env:ImageOS"
+          Write-Output "ImageVersion $env:ImageVersion"
+          "runner_image=$env:ImageOS $env:ImageVersion" >> $env:GITHUB_OUTPUT
+
+          $commit = git rev-parse HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'git rev-parse HEAD failed.' }
+          Write-Output "Source HEAD $commit"
+          if ($commit -cne $env:SOURCE_COMMIT) { throw 'Unexpected source commit.' }
+          foreach ($marker in 'MAX_QUEUED_PACKETS_PER_NODE', 'ReleaseHwQueueNode') {
+            if (-not (Select-String -LiteralPath 'PresentData/GpuTrace.cpp' -Pattern $marker -SimpleMatch -CaseSensitive -Quiet)) {
+              throw "Missing GPU queue fix marker $marker."
+            }
+          }
+
+      - name: Check CMake version
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $minimumVersion = [version]$env:CMAKE_MINIMUM_VERSION
+          $versionPattern = '^cmake version (\d+\.\d+\.\d+)$'
+          $versionLines = @(cmake --version)
+          if ($LASTEXITCODE -ne 0) { throw 'cmake --version failed.' }
+          if ($versionLines[0] -notmatch $versionPattern) {
+            throw "Unexpected CMake version output: $($versionLines[0])"
+          }
+          if ([version]$Matches[1] -lt $minimumVersion) {
+            $archiveName = "cmake-$minimumVersion-windows-x86_64"
+            $archivePath = Join-Path $env:RUNNER_TEMP "$archiveName.zip"
+            $url = "https://github.com/Kitware/CMake/releases/download/v$minimumVersion/$archiveName.zip"
+            Write-Output "Replacing $($versionLines[0]) with CMake $minimumVersion."
+            Invoke-WebRequest -Uri $url -OutFile $archivePath
+            $archiveHash = (Get-FileHash -LiteralPath $archivePath -Algorithm SHA256).Hash
+            if ($archiveHash -ne $env:CMAKE_ARCHIVE_SHA256) { throw 'CMake archive SHA-256 mismatch.' }
+            Expand-Archive -LiteralPath $archivePath -DestinationPath $env:RUNNER_TEMP
+            $cmakeDirectory = Join-Path $env:RUNNER_TEMP "$archiveName\bin"
+            $env:PATH = "$cmakeDirectory;$env:PATH"
+            $cmakeDirectory >> $env:GITHUB_PATH
+
+            $versionLines = @(cmake --version)
+            if ($LASTEXITCODE -ne 0) { throw 'Installed cmake --version failed.' }
+          }
+          Write-Output $versionLines[0]
+          if ($versionLines[0] -notmatch $versionPattern -or [version]$Matches[1] -lt $minimumVersion) {
+            throw "CMake $minimumVersion or newer is required."
+          }
+
+      - name: Configure and build the console
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $false
+          $python = (Get-Command python.exe -CommandType Application).Source
+          & $python -c 'import sys; print(sys.version.split()[0]); sys.exit(0 if sys.version_info >= (3, 10) else "Python 3.10 or newer is required.")'
+          if ($LASTEXITCODE -ne 0) { throw 'Python version check failed.' }
+          & $python -m pip install -r requirements.txt
+          if ($LASTEXITCODE -ne 0) { throw 'Installing Python requirements failed.' }
+
+          # An inherited override can take precedence over the selected instance's vcpkg.
+          Remove-Item Env:VCPKG_ROOT -ErrorAction SilentlyContinue
+          $releaseDirectory = Join-Path $env:BUILD_DIRECTORY $env:BUILD_CONFIGURATION
+          New-Item -ItemType Directory -Path $releaseDirectory -Force | Out-Null
+          $log = Join-Path $releaseDirectory 'build.log'
+
+          cmake -S . -B $env:BUILD_DIRECTORY -G $env:BUILD_GENERATOR -A $env:BUILD_ARCHITECTURE `
+            "-DPMON_BUILD_SCOPE=$env:BUILD_SCOPE" "-DPMON_PYTHON_EXECUTABLE:FILEPATH=$python" 2>&1 | Tee-Object -FilePath $log
+          if ($LASTEXITCODE -ne 0) { throw 'Console configure failed.' }
+
+          $project = Join-Path $env:BUILD_DIRECTORY 'PresentMon/PresentMonConsole.vcxproj'
+          $sdk = (Select-Xml -LiteralPath $project -XPath '//*[local-name() = "WindowsTargetPlatformVersion"]').Node.InnerText
+          if (-not $sdk) { throw 'Windows SDK version is missing from the generated project.' }
+          "Windows SDK version $sdk" | Tee-Object -FilePath $log -Append
+
+          cmake --build $env:BUILD_DIRECTORY --config $env:BUILD_CONFIGURATION --target PresentMonConsole 2>&1 | Tee-Object -FilePath $log -Append
+          if ($LASTEXITCODE -ne 0) { throw 'Console build failed.' }
+
+      - name: Hash the console executable
+        id: binary
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $releaseDirectory = Join-Path $env:BUILD_DIRECTORY $env:BUILD_CONFIGURATION
+          $executables = @(Get-ChildItem -LiteralPath $releaseDirectory -Filter 'PresentMon*.exe' -File)
+          if ($executables.Count -ne 1) { throw "Expected one console executable, found $($executables.Count)." }
+          $executable = $executables[0]
+          $hash = (Get-FileHash -LiteralPath $executable.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          Write-Output "PRESENTMON_SHA256 $hash"
+          $checksumFile = Join-Path $executable.DirectoryName 'SHA256SUMS.txt'
+          "$hash  $($executable.Name)" | Set-Content -LiteralPath $checksumFile -Encoding ascii
+          "executable=$($executable.FullName)" >> $env:GITHUB_OUTPUT
+          "sha256=$hash" >> $env:GITHUB_OUTPUT
+
+      - name: Upload console, checksum and build log
+        id: artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: presentmon-console-attempt${{ github.run_attempt }}
+          if-no-files-found: error
+          path: |
+            ${{ steps.binary.outputs.executable }}
+            ${{ env.BUILD_DIRECTORY }}/${{ env.BUILD_CONFIGURATION }}/SHA256SUMS.txt
+            ${{ env.BUILD_DIRECTORY }}/${{ env.BUILD_CONFIGURATION }}/build.log
+
+      - name: Run offline console ETL regression tests
+        id: etl
+        continue-on-error: true
+        run: |
+          $ErrorActionPreference = 'Stop'
+          # Match the initial configure so dependency discovery uses the same instance.
+          Remove-Item Env:VCPKG_ROOT -ErrorAction SilentlyContinue
+          cmake -S . -B $env:BUILD_DIRECTORY -DPMON_BUILD_TESTS=ON
+          if ($LASTEXITCODE -ne 0) { throw 'Console ETL test configure failed.' }
+          cmake --build $env:BUILD_DIRECTORY --config $env:BUILD_CONFIGURATION --target PresentMonTests
+          if ($LASTEXITCODE -ne 0) { throw 'Console ETL test build failed.' }
+          ctest --test-dir $env:BUILD_DIRECTORY -C $env:BUILD_CONFIGURATION -L 'console.gold' --no-tests=error --output-on-failure
+          if ($LASTEXITCODE -ne 0) { throw 'Console ETL regression tests failed.' }
+
+      - name: Report console ETL regression failure
+        if: ${{ steps.etl.outcome == 'failure' }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Write-Output '::warning::Console ETL regression step failed. See its log for details.'
+
+  publish:
+    needs: build
+    if: ${{ inputs.publish_release }}
+    runs-on: windows-2022
+    permissions:
+      contents: write
+    steps:
+      - name: Download the build artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.build.outputs.artifact_id }}
+          merge-multiple: true
+          path: release
+
+      - name: Verify and publish the prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUNNER_IMAGE: ${{ needs.build.outputs.runner_image }}
+          EXPECTED_SHA256: ${{ needs.build.outputs.sha256 }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $executables = @(Get-ChildItem -LiteralPath 'release' -Filter 'PresentMon*.exe' -File)
+          if ($executables.Count -ne 1) { throw "Expected one console executable, found $($executables.Count)." }
+          $executable = $executables[0]
+          $checksumFile = Join-Path $executable.DirectoryName 'SHA256SUMS.txt'
+          $hash = (Get-FileHash -LiteralPath $executable.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+          $checksumLine = (Get-Content -LiteralPath $checksumFile -Raw).TrimEnd()
+          if ($hash -cne $env:EXPECTED_SHA256 -or $checksumLine -cne "$hash  $($executable.Name)") {
+            throw 'Downloaded console SHA-256 or checksum file does not match the build.'
+          }
+
+          $tag = "console-$($env:SOURCE_COMMIT.Substring(0, 8))-run$env:GITHUB_RUN_ID"
+          $configuration = "$env:BUILD_SCOPE $env:BUILD_ARCHITECTURE $env:BUILD_CONFIGURATION ($env:BUILD_GENERATOR)"
+          $title = "$env:SOURCE_COMMIT | $configuration | $env:RUNNER_IMAGE | SHA-256 $hash"
+          $notes = @(
+            "Upstream commit $env:SOURCE_COMMIT"
+            "Build configuration $configuration"
+            "Runner image $env:RUNNER_IMAGE"
+            "SHA-256 $hash"
+          ) -join "`n`n"
+          $notesFile = Join-Path $env:RUNNER_TEMP 'release-notes.txt'
+          $notes | Set-Content -LiteralPath $notesFile -Encoding utf8
+          gh release create $tag $executable.FullName $checksumFile --repo $env:GITHUB_REPOSITORY `
+            --target $env:SOURCE_COMMIT --title $title --notes-file $notesFile --prerelease
+          if ($LASTEXITCODE -ne 0) { throw 'Prerelease publication failed.' }
